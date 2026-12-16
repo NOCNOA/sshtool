@@ -2,7 +2,7 @@
 
 # LiteTerm
 
-**一款轻量、现代、可扩展的桌面端 SSH 客户端（参考 XTerminal 设计）**
+**一款轻量、现代、可扩展的桌面端 SSH 客户端**
 
 基于 Electron + React + TypeScript + xterm.js + ssh2 构建  
 集成按服务器归类的多标签终端、SFTP（含图像预览与在线编辑）、实时监控、端口映射、主机笔记、历史命令与 **内置 MCP Server**

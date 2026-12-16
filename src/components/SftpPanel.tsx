@@ -12,6 +12,7 @@ import {
   Folder,
   FolderPlus,
   Home,
+  Image as ImageIcon,
   RefreshCw,
   Trash2,
   Upload,
@@ -19,8 +20,18 @@ import {
 } from 'lucide-react';
 import { SftpEntry, TerminalSession } from '../types';
 import { FileEditorModal } from './FileEditorModal';
+import { ImagePreviewModal } from './ImagePreviewModal';
+
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.ico', '.avif']);
+
+function isImageFile(name: string): boolean {
+  const dot = name.lastIndexOf('.');
+  if (dot < 0) return false;
+  return IMAGE_EXTS.has(name.slice(dot).toLowerCase());
+}
 
 interface SftpPanelProps {
+  height: number;
   session: TerminalSession | null;
   onClose: () => void;
   onNotify: (msg: string) => void;
@@ -53,7 +64,7 @@ function joinRemote(base: string, name: string): string {
   return base === '/' ? `/${name}` : `${base.replace(/\/+$/, '')}/${name}`;
 }
 
-export const SftpPanel: React.FC<SftpPanelProps> = ({ session, onClose, onNotify }) => {
+export const SftpPanel: React.FC<SftpPanelProps> = ({ height, session, onClose, onNotify }) => {
   const [pathBySession, setPathBySession] = useState<Record<string, string>>({});
   const [pathInput, setPathInput] = useState('~');
   const [entries, setEntries] = useState<SftpEntry[]>([]);
@@ -75,6 +86,7 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ session, onClose, onNotify
   const [renameValue, setRenameValue] = useState('');
 
   const [editorFile, setEditorFile] = useState<{ path: string; content: string } | null>(null);
+  const [previewImageIndex, setPreviewImageIndex] = useState<number | null>(null);
 
   const isConnectedSsh = session?.kind === 'ssh' && session.status === 'connected';
   const sessionId = session?.id || '';
@@ -130,6 +142,18 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ session, onClose, onNotify
       return true;
     });
   }, [entries, showHidden, filter]);
+
+  const visibleImages = useMemo(
+    () => visibleEntries.filter((item) => !item.isDirectory && isImageFile(item.name)),
+    [visibleEntries]
+  );
+
+  const handleOpenImagePreview = (entry: SftpEntry) => {
+    const idx = visibleImages.findIndex((img) => img.path === entry.path);
+    if (idx >= 0) {
+      setPreviewImageIndex(idx);
+    }
+  };
 
   const handleUploadFiles = async (localPaths: string[]) => {
     if (!isConnectedSsh || !localPaths.length) return;
@@ -243,6 +267,7 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ session, onClose, onNotify
   return (
     <div
       className={`sftp-drawer ${dragOver ? 'drag-over' : ''}`}
+      style={{ height }}
       onDragOver={(e) => {
         if (isConnectedSsh) {
           e.preventDefault();
@@ -445,6 +470,8 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ session, onClose, onNotify
                           onDoubleClick={() => {
                             if (entry.isDirectory) {
                               void loadDir(sessionId, entry.path);
+                            } else if (isImageFile(entry.name)) {
+                              handleOpenImagePreview(entry);
                             } else {
                               void handleOpenEditor(entry);
                             }
@@ -452,6 +479,8 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ session, onClose, onNotify
                         >
                           {entry.isDirectory ? (
                             <Folder size={14} color="#f59e0b" />
+                          ) : isImageFile(entry.name) ? (
+                            <ImageIcon size={14} color="var(--accent)" />
                           ) : (
                             <File size={14} color="var(--text-secondary)" />
                           )}
@@ -470,14 +499,25 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ session, onClose, onNotify
                       <div className="sftp-row-actions">
                         {!entry.isDirectory && (
                           <>
-                            <button
-                              className="icon-btn"
-                              style={{ width: 24, height: 24 }}
-                              title="在线编辑"
-                              onClick={() => void handleOpenEditor(entry)}
-                            >
-                              <FileCode2 size={13} />
-                            </button>
+                            {isImageFile(entry.name) ? (
+                              <button
+                                className="icon-btn"
+                                style={{ width: 24, height: 24, color: 'var(--accent)' }}
+                                title="预览图片"
+                                onClick={() => handleOpenImagePreview(entry)}
+                              >
+                                <ImageIcon size={13} />
+                              </button>
+                            ) : (
+                              <button
+                                className="icon-btn"
+                                style={{ width: 24, height: 24 }}
+                                title="在线编辑"
+                                onClick={() => void handleOpenEditor(entry)}
+                              >
+                                <FileCode2 size={13} />
+                              </button>
+                            )}
                             <button
                               className="icon-btn"
                               style={{ width: 24, height: 24 }}
@@ -550,6 +590,16 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ session, onClose, onNotify
             await loadDir(sessionId, currentPath);
           }}
           onClose={() => setEditorFile(null)}
+        />
+      )}
+
+      {previewImageIndex !== null && visibleImages.length > 0 && (
+        <ImagePreviewModal
+          sessionId={sessionId}
+          images={visibleImages}
+          initialIndex={Math.min(previewImageIndex, visibleImages.length - 1)}
+          onDownload={(entry) => void handleDownload(entry)}
+          onClose={() => setPreviewImageIndex(null)}
         />
       )}
     </div>

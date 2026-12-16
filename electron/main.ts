@@ -1,11 +1,24 @@
 import path from 'path';
+import net from 'net';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { AppStore } from './services/store';
 import { SshManager } from './services/sshManager';
 import { SftpManager } from './services/sftpManager';
 import { MonitorManager } from './services/monitorManager';
 import { LocalPtyManager } from './services/localPtyManager';
-import { AppSettings, HostSaveInput, LocalShellType, SshConnectOptions, SnippetItem } from './types';
+import { McpServerManager } from './services/mcpServer';
+import { TunnelManager } from './services/tunnelManager';
+import { parseSshConfigFile } from './services/sshConfigParser';
+import {
+  AppSettings,
+  HostNote,
+  HostSaveInput,
+  LocalShellType,
+  McpConfig,
+  SshConnectOptions,
+  SnippetItem,
+  TunnelRule,
+} from './types';
 
 let mainWindow: BrowserWindow | null = null;
 let store: AppStore;
@@ -13,6 +26,8 @@ let sshManager: SshManager;
 let sftpManager: SftpManager;
 let monitorManager: MonitorManager;
 let localPtyManager: LocalPtyManager;
+let mcpServer: McpServerManager;
+let tunnelManager: TunnelManager;
 
 function sendToRenderer(channel: string, payload: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -28,6 +43,7 @@ function createWindow(): void {
     minHeight: 580,
     frame: false,
     backgroundColor: '#0c0d10',
+    icon: path.join(__dirname, '..', 'build', 'icon.png'),
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -76,6 +92,11 @@ function registerIpcHandlers(): void {
   ipcMain.handle('store:getHosts', () => store.getHosts());
   ipcMain.handle('store:saveHost', (_e, host: HostSaveInput) => store.saveHost(host));
   ipcMain.handle('store:deleteHost', (_e, id: string) => store.deleteHost(id));
+  ipcMain.handle(
+    'store:moveHost',
+    (_e, hostId: string, targetGroup: string, beforeHostId?: string) =>
+      store.moveHost(hostId, targetGroup, beforeHostId)
+  );
   ipcMain.handle('store:getGroups', () => store.getGroups());
   ipcMain.handle('store:addGroup', (_e, name: string) => store.addGroup(name));
   ipcMain.handle('store:deleteGroup', (_e, name: string) => store.deleteGroup(name));
@@ -88,6 +109,36 @@ function registerIpcHandlers(): void {
   ipcMain.handle('store:saveSettings', (_e, partial: Partial<AppSettings>) =>
     store.saveSettings(partial)
   );
+  ipcMain.handle('store:getNotes', (_e, hostKey?: string) => store.getNotes(hostKey));
+  ipcMain.handle(
+    'store:saveNote',
+    (_e, note: Omit<HostNote, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }) =>
+      store.saveNote(note)
+  );
+  ipcMain.handle('store:deleteNote', (_e, id: string) => store.deleteNote(id));
+  ipcMain.handle('store:getTunnels', (_e, hostId?: string) => store.getTunnels(hostId));
+  ipcMain.handle(
+    'store:saveTunnel',
+    (_e, rule: Omit<TunnelRule, 'id' | 'createdAt'> & { id?: string }) => store.saveTunnel(rule)
+  );
+  ipcMain.handle('store:deleteTunnel', (_e, id: string) => {
+    tunnelManager.stop(id);
+    store.deleteTunnel(id);
+  });
+  ipcMain.handle('store:getHistory', (_e, hostKey?: string) => store.getHistory(hostKey));
+  ipcMain.handle('store:addHistory', (_e, hostKey: string, command: string) =>
+    store.addHistory(hostKey, command)
+  );
+  ipcMain.handle('store:clearHistory', (_e, hostKey?: string) => store.clearHistory(hostKey));
+  ipcMain.handle('sshConfig:parse', (_e, customPath?: string) => parseSshConfigFile(customPath));
+  ipcMain.handle('dialog:selectSshConfig', async () => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '选择 SSH Config 文件',
+      properties: ['openFile', 'showHiddenFiles'],
+    });
+    return res.canceled || res.filePaths.length === 0 ? null : res.filePaths[0];
+  });
 
   // Dialogs
   ipcMain.handle('dialog:selectPrivateKey', async () => {
@@ -121,6 +172,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle('ssh:connect', async (_e, options: SshConnectOptions) => {
     try {
       await sshManager.connect(options);
+      if (options.hostId) {
+        void tunnelManager.autoStartForHost(options.sessionId, options.hostId);
+      }
       return { ok: true };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -129,6 +183,49 @@ function registerIpcHandlers(): void {
   ipcMain.handle('ssh:test', async (_e, options: SshConnectOptions) => {
     return sshManager.testConnection(options);
   });
+  ipcMain.handle(
+    'ssh:probeLatencies',
+    async (_e, targets: Array<{ id: string; host: string; port: number }>) => {
+      const probeOne = (target: { id: string; host: string; port: number }) =>
+        new Promise<{ id: string; ok: boolean; latencyMs: number | null }>((resolve) => {
+          const start = Date.now();
+          let settled = false;
+          const sock = net.createConnection({
+            host: target.host,
+            port: Number(target.port) || 22,
+          });
+          const finish = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            try {
+              sock.destroy();
+            } catch {
+              // ignore
+            }
+            resolve({
+              id: target.id,
+              ok,
+              latencyMs: ok ? Math.max(1, Date.now() - start) : null,
+            });
+          };
+          sock.setTimeout(2500);
+          sock.once('connect', () => finish(true));
+          sock.once('timeout', () => finish(false));
+          sock.once('error', () => finish(false));
+        });
+
+      const results: Record<string, { ok: boolean; latencyMs: number | null }> = {};
+      const concurrency = 8;
+      for (let i = 0; i < targets.length; i += concurrency) {
+        const batch = targets.slice(i, i + concurrency);
+        const batchRes = await Promise.all(batch.map(probeOne));
+        for (const r of batchRes) {
+          results[r.id] = { ok: r.ok, latencyMs: r.latencyMs };
+        }
+      }
+      return results;
+    }
+  );
   ipcMain.on('ssh:write', (_e, sessionId: string, data: string) => {
     sshManager.write(sessionId, data);
   });
@@ -139,6 +236,29 @@ function registerIpcHandlers(): void {
     monitorManager.stop(sessionId);
     sftpManager.closeSession(sessionId);
     sshManager.disconnect(sessionId);
+  });
+  ipcMain.handle('ssh:fetchRemoteHistory', async (_e, sessionId: string) => {
+    const cmd = [
+      'for f in "$HOME/.zsh_history" "$HOME/.bash_history" "$HOME/.ash_history" "$HOME/.sh_history"; do',
+      '  if [ -r "$f" ]; then tail -n 400 "$f"; fi;',
+      'done',
+    ].join(' ');
+    const raw = await sshManager.exec(sessionId, cmd, 8000);
+    const seen = new Set<string>();
+    const results: string[] = [];
+    const lines = raw.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let line = lines[i].trim();
+      if (!line || line.startsWith('#')) continue;
+      // Strip zsh extended history prefix ": 1700000000:0;actual command"
+      const zshMatch = line.match(/^:\s*\d+:\d+;(.*)$/);
+      if (zshMatch) line = zshMatch[1].trim();
+      if (!line || seen.has(line)) continue;
+      seen.add(line);
+      results.push(line);
+      if (results.length >= 300) break;
+    }
+    return results;
   });
 
   // Local Terminal
@@ -194,6 +314,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle('sftp:readText', (_e, sessionId: string, remotePath: string) =>
     sftpManager.readTextFile(sessionId, remotePath)
   );
+  ipcMain.handle('sftp:readImage', (_e, sessionId: string, remotePath: string) =>
+    sftpManager.readImageFile(sessionId, remotePath)
+  );
   ipcMain.handle('sftp:writeText', (_e, sessionId: string, remotePath: string, content: string) =>
     sftpManager.writeTextFile(sessionId, remotePath, content)
   );
@@ -205,6 +328,24 @@ function registerIpcHandlers(): void {
   ipcMain.handle('monitor:stop', (_e, sessionId: string) => {
     monitorManager.stop(sessionId);
   });
+
+  // MCP Server
+  ipcMain.handle('mcp:getStatus', () => mcpServer.getStatus());
+  ipcMain.handle('mcp:start', () => mcpServer.start());
+  ipcMain.handle('mcp:stop', () => mcpServer.stop());
+  ipcMain.handle('mcp:updateConfig', (_e, partial: Partial<McpConfig>) =>
+    mcpServer.updateConfig(partial)
+  );
+  ipcMain.handle('mcp:regenerateToken', () => mcpServer.regenerateToken());
+  ipcMain.handle('mcp:getLogs', () => mcpServer.getLogs());
+  ipcMain.handle('mcp:clearLogs', () => mcpServer.clearLogs());
+
+  // Port Forwarding / Tunnels
+  ipcMain.handle('tunnels:getStates', () => tunnelManager.getStates());
+  ipcMain.handle('tunnels:start', (_e, sessionId: string, ruleId: string) =>
+    tunnelManager.start(sessionId, ruleId)
+  );
+  ipcMain.handle('tunnels:stop', (_e, ruleId: string) => tunnelManager.stop(ruleId));
 }
 
 app.whenReady().then(() => {
@@ -224,8 +365,27 @@ app.whenReady().then(() => {
       sendToRenderer('terminal:status', { sessionId, status, message }),
   });
 
+  const stdioBridgePath = app.isPackaged
+    ? path.join(process.resourcesPath, 'mcp', 'stdio-bridge.js')
+    : path.join(__dirname, '..', 'mcp', 'stdio-bridge.js');
+
+  mcpServer = new McpServerManager(store, stdioBridgePath, {
+    onStatusChange: (status) => sendToRenderer('mcp:status', status),
+    onAuditLog: (entry) => sendToRenderer('mcp:audit', entry),
+  });
+  tunnelManager = new TunnelManager(sshManager, store, (states) => {
+    sendToRenderer('tunnels:states', states);
+  });
+
   registerIpcHandlers();
   createWindow();
+
+  const mcpCfg = store.getMcpConfig();
+  if (mcpCfg.autoStart) {
+    void mcpServer.start().catch(() => {
+      // ignore port conflict on auto-start
+    });
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -235,6 +395,8 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
+  tunnelManager?.stopAll();
+  void mcpServer?.stop();
   monitorManager?.stopAll();
   sshManager?.disconnectAll();
   localPtyManager?.killAll();

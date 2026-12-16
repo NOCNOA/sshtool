@@ -258,6 +258,54 @@ export class SftpManager {
     });
   }
 
+  public async readImageFile(
+    sessionId: string,
+    remotePath: string,
+    maxBytes = 15 * 1024 * 1024
+  ): Promise<{ dataUrl: string; mimeType: string; size: number }> {
+    const sftp = await this.getSftp(sessionId);
+    const stats = await new Promise<{ size: number }>((resolve, reject) => {
+      sftp.stat(remotePath, (err, st) => {
+        if (err) reject(err);
+        else resolve(st);
+      });
+    });
+
+    if (stats.size > maxBytes) {
+      throw new Error(
+        `图片过大 (${(stats.size / 1024 / 1024).toFixed(2)} MB)，在线预览仅支持 15MB 以内的图像`
+      );
+    }
+
+    const ext = path.posix.extname(remotePath).toLowerCase();
+    const mimeMap: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.gif': 'image/gif',
+      '.webp': 'image/webp',
+      '.svg': 'image/svg+xml',
+      '.bmp': 'image/bmp',
+      '.ico': 'image/x-icon',
+      '.avif': 'image/avif',
+    };
+    const mimeType = mimeMap[ext] || 'application/octet-stream';
+
+    const buffer = await new Promise<Buffer>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      const stream = sftp.createReadStream(remotePath);
+      stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+      stream.on('error', (err: Error) => reject(err));
+      stream.on('end', () => resolve(Buffer.concat(chunks)));
+    });
+
+    return {
+      dataUrl: `data:${mimeType};base64,${buffer.toString('base64')}`,
+      mimeType,
+      size: buffer.length,
+    };
+  }
+
   public async writeTextFile(sessionId: string, remotePath: string, content: string): Promise<void> {
     const sftp = await this.getSftp(sessionId);
     return new Promise((resolve, reject) => {

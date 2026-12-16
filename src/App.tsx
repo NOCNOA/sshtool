@@ -1,26 +1,37 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Activity, Code2, Palette, Radio, Terminal } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, ArrowLeftRight, Code2, Cpu, FileText, History, Radio, Terminal, X } from 'lucide-react';
 import {
   AppSettings,
+  CommandHistoryItem,
+  HostNote,
   HostPublic,
   HostSaveInput,
   LocalShellType,
+  McpAuditEntry,
+  McpStatus,
   SnippetItem,
   TerminalSession,
+  TunnelRule,
+  TunnelRuntimeState,
   WorkspaceTab,
 } from './types';
-import { TitleBar } from './components/TitleBar';
+import { RightDrawerFeature, TitleBar } from './components/TitleBar';
+import { ServerSubTabBar } from './components/ServerSubTabBar';
 import { Sidebar } from './components/Sidebar';
 import { WelcomeView } from './components/WelcomeView';
 import { SplitContainer } from './components/SplitContainer';
 import { SftpPanel } from './components/SftpPanel';
 import { MonitorPanel } from './components/MonitorPanel';
 import { SnippetsPanel } from './components/SnippetsPanel';
+import { getSessionHostKey, NotesPanel } from './components/NotesPanel';
+import { TunnelsPanel } from './components/TunnelsPanel';
+import { HistoryPanel } from './components/HistoryPanel';
 import { HostModal } from './components/HostModal';
+import { SshConfigImportModal } from './components/SshConfigImportModal';
 import { SettingsModal } from './components/SettingsModal';
-import { ThemePickerModal } from './components/ThemePickerModal';
+import { McpModal } from './components/McpModal';
 import { terminalBus } from './utils/terminalBus';
-import { APP_THEMES, applyAppThemeToDocument } from './themes/themes';
+import { applyAppThemeToDocument } from './themes/themes';
 
 const DEFAULT_SETTINGS: AppSettings = {
   appTheme: 'dark',
@@ -38,11 +49,47 @@ function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
+interface LayoutSizes {
+  sidebarWidth: number;
+  rightDrawerWidth: number;
+  sftpHeight: number;
+}
+
+const DEFAULT_LAYOUT: LayoutSizes = {
+  sidebarWidth: 260,
+  rightDrawerWidth: 310,
+  sftpHeight: 270,
+};
+
+function loadLayoutSizes(): LayoutSizes {
+  try {
+    const raw = localStorage.getItem('liteterm:layout');
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<LayoutSizes>;
+      return {
+        sidebarWidth: Math.min(520, Math.max(180, Number(parsed.sidebarWidth) || DEFAULT_LAYOUT.sidebarWidth)),
+        rightDrawerWidth: Math.min(540, Math.max(240, Number(parsed.rightDrawerWidth) || DEFAULT_LAYOUT.rightDrawerWidth)),
+        sftpHeight: Math.min(600, Math.max(140, Number(parsed.sftpHeight) || DEFAULT_LAYOUT.sftpHeight)),
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { ...DEFAULT_LAYOUT };
+}
+
 export const App: React.FC = () => {
   const [hosts, setHosts] = useState<HostPublic[]>([]);
   const [groups, setGroups] = useState<string[]>(['默认分组']);
   const [snippets, setSnippets] = useState<SnippetItem[]>([]);
+  const [notes, setNotes] = useState<HostNote[]>([]);
+  const [tunnels, setTunnels] = useState<TunnelRule[]>([]);
+  const [tunnelStates, setTunnelStates] = useState<TunnelRuntimeState[]>([]);
+  const [localHistory, setLocalHistory] = useState<CommandHistoryItem[]>([]);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const cmdBufferRef = useRef<Record<string, string>>({});
+  const lastActiveTabByServerRef = useRef<Record<string, string>>({});
+  const serverTabCounterRef = useRef<Record<string, number>>({});
 
   const [sessions, setSessions] = useState<Record<string, TerminalSession>>({});
   const [tabs, setTabs] = useState<WorkspaceTab[]>([]);
@@ -50,15 +97,21 @@ export const App: React.FC = () => {
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sftpOpen, setSftpOpen] = useState(false);
-  const [rightDrawerTab, setRightDrawerTab] = useState<'monitor' | 'snippets' | null>('snippets');
+  const [rightDrawerTab, setRightDrawerTab] = useState<RightDrawerFeature>(null);
   const [isMaximized, setIsMaximized] = useState(false);
+
+  const [layout, setLayout] = useState<LayoutSizes>(loadLayoutSizes);
+  const [resizingTarget, setResizingTarget] = useState<'sidebar' | 'right' | 'sftp' | null>(null);
 
   const [hostModal, setHostModal] = useState<{ open: boolean; host: HostPublic | null }>({
     open: false,
     host: null,
   });
+  const [sshImportOpen, setSshImportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [themePickerOpen, setThemePickerOpen] = useState(false);
+  const [mcpOpen, setMcpOpen] = useState(false);
+  const [mcpStatus, setMcpStatus] = useState<McpStatus | null>(null);
+  const [mcpLogs, setMcpLogs] = useState<McpAuditEntry[]>([]);
   const [toast, setToast] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -70,6 +123,66 @@ export const App: React.FC = () => {
     const t = setTimeout(() => setToast(null), 2600);
     return () => clearTimeout(t);
   }, [toast]);
+
+  // Persist layout panel sizes
+  useEffect(() => {
+    try {
+      localStorage.setItem('liteterm:layout', JSON.stringify(layout));
+    } catch {
+      // ignore
+    }
+  }, [layout]);
+
+  const startPanelResize = useCallback(
+    (target: 'sidebar' | 'right' | 'sftp', e: React.MouseEvent) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const startVal =
+        target === 'sidebar'
+          ? layout.sidebarWidth
+          : target === 'right'
+          ? layout.rightDrawerWidth
+          : layout.sftpHeight;
+
+      setResizingTarget(target);
+      const prevCursor = document.body.style.cursor;
+      const prevSelect = document.body.style.userSelect;
+      document.body.style.cursor = target === 'sftp' ? 'row-resize' : 'col-resize';
+      document.body.style.userSelect = 'none';
+
+      let rafId = 0;
+      const onMouseMove = (ev: MouseEvent) => {
+        cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(() => {
+          if (target === 'sidebar') {
+            const next = Math.min(520, Math.max(180, startVal + (ev.clientX - startX)));
+            setLayout((prev) => ({ ...prev, sidebarWidth: next }));
+          } else if (target === 'right') {
+            const next = Math.min(540, Math.max(240, startVal + (startX - ev.clientX)));
+            setLayout((prev) => ({ ...prev, rightDrawerWidth: next }));
+          } else {
+            const maxH = Math.max(260, Math.floor(window.innerHeight * 0.65));
+            const next = Math.min(maxH, Math.max(140, startVal + (startY - ev.clientY)));
+            setLayout((prev) => ({ ...prev, sftpHeight: next }));
+          }
+        });
+      };
+
+      const onMouseUp = () => {
+        cancelAnimationFrame(rafId);
+        setResizingTarget(null);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevSelect;
+        window.removeEventListener('mousemove', onMouseMove);
+        window.removeEventListener('mouseup', onMouseUp);
+      };
+
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', onMouseUp);
+    },
+    [layout]
+  );
 
   // Apply dynamic full-app theme variables
   useEffect(() => {
@@ -84,17 +197,34 @@ export const App: React.FC = () => {
       window.liteterm.store.getHosts(),
       window.liteterm.store.getGroups(),
       window.liteterm.store.getSnippets(),
+      window.liteterm.store.getNotes(),
+      window.liteterm.store.getTunnels(),
+      window.liteterm.tunnels.getStates(),
+      window.liteterm.store.getHistory(),
       window.liteterm.store.getSettings(),
       window.liteterm.window.isMaximized(),
-    ]).then(([h, g, sn, st, max]) => {
+      window.liteterm.mcp.getStatus(),
+      window.liteterm.mcp.getLogs(),
+    ]).then(([h, g, sn, nt, tn, tnStates, hist, st, max, mcpSt, logs]) => {
       setHosts(h);
       setGroups(g);
       setSnippets(sn);
+      setNotes(nt);
+      setTunnels(tn);
+      setTunnelStates(tnStates);
+      setLocalHistory(hist);
       setSettings(st);
       setIsMaximized(max);
+      setMcpStatus(mcpSt);
+      setMcpLogs(logs);
     });
 
     const unsubMax = window.liteterm.window.onMaximizedChange(setIsMaximized);
+    const unsubMcpStatus = window.liteterm.mcp.onStatusChange(setMcpStatus);
+    const unsubMcpAudit = window.liteterm.mcp.onAuditLog((entry) => {
+      setMcpLogs((prev) => [entry, ...prev].slice(0, 200));
+    });
+    const unsubTunnels = window.liteterm.tunnels.onStateChange(setTunnelStates);
     const unsubStatus = window.liteterm.terminal.onStatus(({ sessionId, status, message }) => {
       setSessions((prev) => {
         const cur = prev[sessionId];
@@ -108,6 +238,9 @@ export const App: React.FC = () => {
 
     return () => {
       unsubMax();
+      unsubMcpStatus();
+      unsubMcpAudit();
+      unsubTunnels();
       unsubStatus();
     };
   }, []);
@@ -116,6 +249,17 @@ export const App: React.FC = () => {
     () => tabs.find((t) => t.id === activeTabId) || null,
     [tabs, activeTabId]
   );
+
+  const activeServerTabs = useMemo(() => {
+    if (!activeTab) return [];
+    return tabs.filter((t) => t.serverKey === activeTab.serverKey);
+  }, [tabs, activeTab]);
+
+  useEffect(() => {
+    if (activeTab) {
+      lastActiveTabByServerRef.current[activeTab.serverKey] = activeTab.id;
+    }
+  }, [activeTab]);
 
   const activeSession = useMemo(() => {
     if (!activeTab) return null;
@@ -162,9 +306,22 @@ export const App: React.FC = () => {
         setActiveTabId(targetTabId);
       } else {
         const tabId = makeId('tab');
+        const serverKey =
+          session.kind === 'local'
+            ? 'local'
+            : session.hostId || `quick:${session.subtitle}`;
+        const serverTitle = session.kind === 'local' ? '本地终端' : session.title;
+        const nextNum = (serverTabCounterRef.current[serverKey] || 0) + 1;
+        serverTabCounterRef.current[serverKey] = nextNum;
+        const subTitle =
+          session.kind === 'local' ? `${session.title} ${nextNum}` : `终端 ${nextNum}`;
+
         const newTab: WorkspaceTab = {
           id: tabId,
-          title: session.title,
+          serverKey,
+          serverTitle,
+          serverColor: session.color,
+          title: subTitle,
           layout: 'single',
           paneIds: [session.id],
           activePaneId: session.id,
@@ -172,6 +329,7 @@ export const App: React.FC = () => {
         };
         setTabs((prev) => [...prev, newTab]);
         setActiveTabId(tabId);
+        lastActiveTabByServerRef.current[serverKey] = tabId;
       }
 
       // Connect after pane state is scheduled
@@ -255,6 +413,44 @@ export const App: React.FC = () => {
       setTabs((prev) => {
         const next = prev.filter((t) => t.id !== tabId);
         if (activeTabId === tabId) {
+          // Prefer staying on another sub-tab of the same server
+          const sameServerTabs = next.filter((t) => t.serverKey === tab.serverKey);
+          if (sameServerTabs.length > 0) {
+            setActiveTabId(sameServerTabs[sameServerTabs.length - 1].id);
+          } else {
+            setActiveTabId(next.length > 0 ? next[next.length - 1].id : null);
+          }
+        }
+        return next;
+      });
+    },
+    [tabs, activeTabId, disposeSession]
+  );
+
+  const handleSelectServer = useCallback(
+    (serverKey: string) => {
+      const serverTabs = tabs.filter((t) => t.serverKey === serverKey);
+      if (serverTabs.length === 0) return;
+      const remembered = lastActiveTabByServerRef.current[serverKey];
+      const target = serverTabs.find((t) => t.id === remembered) || serverTabs[serverTabs.length - 1];
+      setActiveTabId(target.id);
+    },
+    [tabs]
+  );
+
+  const handleCloseServer = useCallback(
+    (serverKey: string) => {
+      const toClose = tabs.filter((t) => t.serverKey === serverKey);
+      if (toClose.length === 0) return;
+      for (const t of toClose) {
+        for (const pid of t.paneIds) {
+          disposeSession(pid);
+        }
+      }
+      delete lastActiveTabByServerRef.current[serverKey];
+      setTabs((prev) => {
+        const next = prev.filter((t) => t.serverKey !== serverKey);
+        if (toClose.some((t) => t.id === activeTabId)) {
           setActiveTabId(next.length > 0 ? next[next.length - 1].id : null);
         }
         return next;
@@ -262,6 +458,28 @@ export const App: React.FC = () => {
     },
     [tabs, activeTabId, disposeSession]
   );
+
+  const handleRenameTab = useCallback((tabId: string, newTitle: string) => {
+    setTabs((prev) =>
+      prev.map((t) => (t.id === tabId ? { ...t, title: newTitle } : t))
+    );
+  }, []);
+
+  const handleNewSubTabForActiveServer = useCallback(() => {
+    if (!activeTab) return;
+    if (activeTab.serverKey === 'local') {
+      handleOpenLocalShell(activeSession?.shellType || 'powershell', false);
+      return;
+    }
+    const savedHost = hosts.find((h) => h.id === activeTab.serverKey);
+    if (savedHost) {
+      handleConnectHost(savedHost, false);
+      return;
+    }
+    if (activeSession?.quickConnect) {
+      handleQuickConnect(activeSession.quickConnect);
+    }
+  }, [activeTab, activeSession, hosts, handleOpenLocalShell, handleConnectHost, handleQuickConnect]);
 
   const handleClosePane = useCallback(
     (tabId: string, sessionId: string) => {
@@ -328,18 +546,60 @@ export const App: React.FC = () => {
     [sessions]
   );
 
+  const recordCommandHistory = useCallback((sessionId: string, command: string) => {
+    const cleaned = command.trim();
+    if (!cleaned) return;
+    const s = sessions[sessionId];
+    const hostKey = getSessionHostKey(s || null);
+    void window.liteterm.store.addHistory(hostKey, cleaned).then((added) => {
+      if (added) {
+        setLocalHistory((prev) => [
+          added,
+          ...prev.filter((h) => !(h.hostKey === hostKey && h.command === cleaned)),
+        ]);
+      }
+    });
+  }, [sessions]);
+
+  const trackTypedCommand = useCallback(
+    (sessionId: string, data: string) => {
+      // Ignore ANSI escape sequences (arrows, home/end, etc.)
+      if (data.startsWith('\x1b')) return;
+      let buf = cmdBufferRef.current[sessionId] || '';
+      for (let i = 0; i < data.length; i++) {
+        const ch = data[i];
+        if (ch === '\r' || ch === '\n') {
+          if (buf.trim()) {
+            recordCommandHistory(sessionId, buf);
+          }
+          buf = '';
+        } else if (ch === '\x7f' || ch === '\b') {
+          buf = buf.slice(0, -1);
+        } else if (ch === '\x03' || ch === '\x15') {
+          buf = '';
+        } else if (ch >= ' ') {
+          buf += ch;
+        }
+      }
+      cmdBufferRef.current[sessionId] = buf.slice(-1000);
+    },
+    [recordCommandHistory]
+  );
+
   const handleUserInput = useCallback(
     (tabId: string, sessionId: string, data: string) => {
       const tab = tabs.find((t) => t.id === tabId);
       if (tab?.broadcast && tab.paneIds.length > 1) {
         for (const pid of tab.paneIds) {
           writeToSession(pid, data);
+          trackTypedCommand(pid, data);
         }
       } else {
         writeToSession(sessionId, data);
+        trackTypedCommand(sessionId, data);
       }
     },
-    [tabs, writeToSession]
+    [tabs, writeToSession, trackTypedCommand]
   );
 
   const handleSendSnippet = useCallback(
@@ -349,12 +609,14 @@ export const App: React.FC = () => {
       if (activeTab.broadcast && activeTab.paneIds.length > 1) {
         for (const pid of activeTab.paneIds) {
           writeToSession(pid, payload);
+          if (autoEnter) recordCommandHistory(pid, command);
         }
       } else {
         writeToSession(activeTab.activePaneId, payload);
+        if (autoEnter) recordCommandHistory(activeTab.activePaneId, command);
       }
     },
-    [activeTab, writeToSession]
+    [activeTab, writeToSession, recordCommandHistory]
   );
 
   const handleReconnect = useCallback(
@@ -393,6 +655,15 @@ export const App: React.FC = () => {
       } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 's') {
         e.preventDefault();
         setRightDrawerTab((prev) => (prev === 'snippets' ? null : 'snippets'));
+      } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        setRightDrawerTab((prev) => (prev === 'notes' ? null : 'notes'));
+      } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setRightDrawerTab((prev) => (prev === 'tunnels' ? null : 'tunnels'));
+      } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        setRightDrawerTab((prev) => (prev === 'history' ? null : 'history'));
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -410,11 +681,35 @@ export const App: React.FC = () => {
     showToast(input.id ? '主机配置已更新' : '已添加新主机');
   };
 
+  const handleImportSshConfigHosts = async (inputs: HostSaveInput[]) => {
+    for (const input of inputs) {
+      await window.liteterm.store.saveHost(input);
+    }
+    const [updatedHosts, updatedGroups] = await Promise.all([
+      window.liteterm.store.getHosts(),
+      window.liteterm.store.getGroups(),
+    ]);
+    setHosts(updatedHosts);
+    setGroups(updatedGroups);
+    showToast(`已成功导入 ${inputs.length} 台 SSH 主机`);
+  };
+
+  const handleClearLocalHistory = async (hostKey: string) => {
+    await window.liteterm.store.clearHistory(hostKey);
+    setLocalHistory(await window.liteterm.store.getHistory());
+    showToast('已清空本机命令记录');
+  };
+
   const handleDeleteHost = async (host: HostPublic) => {
     if (!window.confirm(`确定删除主机 "${host.name}" (${host.host}) 吗？`)) return;
     await window.liteterm.store.deleteHost(host.id);
     setHosts(await window.liteterm.store.getHosts());
     showToast('已删除主机');
+  };
+
+  const handleMoveHost = async (hostId: string, targetGroup: string, beforeHostId?: string) => {
+    const updated = await window.liteterm.store.moveHost(hostId, targetGroup, beforeHostId);
+    setHosts(updated);
   };
 
   const handleAddGroup = async (name: string) => {
@@ -433,6 +728,51 @@ export const App: React.FC = () => {
     setSnippets(await window.liteterm.store.getSnippets());
   };
 
+  const handleSaveNote = async (
+    note: Omit<HostNote, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }
+  ) => {
+    const saved = await window.liteterm.store.saveNote(note);
+    setNotes(await window.liteterm.store.getNotes());
+    return saved;
+  };
+
+  const handleDeleteNote = async (id: string) => {
+    await window.liteterm.store.deleteNote(id);
+    setNotes(await window.liteterm.store.getNotes());
+    showToast('已删除笔记');
+  };
+
+  const handleSaveTunnel = async (rule: Omit<TunnelRule, 'id' | 'createdAt'> & { id?: string }) => {
+    await window.liteterm.store.saveTunnel(rule);
+    setTunnels(await window.liteterm.store.getTunnels());
+    showToast('端口映射规则已保存');
+  };
+
+  const handleDeleteTunnel = async (id: string) => {
+    await window.liteterm.store.deleteTunnel(id);
+    setTunnels(await window.liteterm.store.getTunnels());
+    showToast('已删除端口映射规则');
+  };
+
+  const handleStartTunnel = async (sessionId: string, ruleId: string) => {
+    try {
+      await window.liteterm.tunnels.start(sessionId, ruleId);
+      showToast('端口映射已启动');
+    } catch (err) {
+      showToast(`启动映射失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleStopTunnel = async (ruleId: string) => {
+    await window.liteterm.tunnels.stop(ruleId);
+    showToast('端口映射已停止');
+  };
+
+  const runningTunnelsCount = useMemo(
+    () => tunnelStates.filter((s) => s.status === 'running').length,
+    [tunnelStates]
+  );
+
   const handleSaveSettings = async (partial: Partial<AppSettings>) => {
     const updated = await window.liteterm.store.saveSettings(partial);
     setSettings(updated);
@@ -447,10 +787,11 @@ export const App: React.FC = () => {
         sidebarOpen={sidebarOpen}
         sftpOpen={sftpOpen}
         rightDrawerTab={rightDrawerTab}
-        appTheme={settings.appTheme}
         isMaximized={isMaximized}
-        onSelectTab={setActiveTabId}
-        onCloseTab={handleCloseTab}
+        mcpRunning={Boolean(mcpStatus?.running)}
+        runningTunnelsCount={runningTunnelsCount}
+        onSelectServer={handleSelectServer}
+        onCloseServer={handleCloseServer}
         onNewLocalTab={() => handleOpenLocalShell('powershell')}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         onToggleSftp={() => setSftpOpen((v) => !v)}
@@ -464,33 +805,37 @@ export const App: React.FC = () => {
             prev.map((t) => (t.id === activeTabId ? { ...t, broadcast: !t.broadcast } : t))
           );
         }}
-        onToggleTheme={() => {
-          const nextId = settings.appTheme === 'dark' ? 'catppuccin-latte' : 'obsidian-frost';
-          const nextMode = settings.appTheme === 'dark' ? 'light' : 'dark';
-          void handleSaveSettings({
-            appTheme: nextMode,
-            uiTheme: nextId,
-            ...(settings.syncTerminalTheme ? { terminalTheme: nextId } : {}),
-          });
-        }}
-        onOpenThemePicker={() => setThemePickerOpen(true)}
+        onOpenMcp={() => setMcpOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
       <div className="app-body">
         {sidebarOpen && (
-          <Sidebar
-            hosts={hosts}
-            groups={groups}
-            hasActiveTab={Boolean(activeTabId)}
-            onConnectHost={(h) => handleConnectHost(h, false)}
-            onConnectHostInSplit={(h) => handleConnectHost(h, true)}
-            onAddHost={() => setHostModal({ open: true, host: null })}
-            onEditHost={(h) => setHostModal({ open: true, host: h })}
-            onDeleteHost={(h) => void handleDeleteHost(h)}
-            onAddGroup={(name) => void handleAddGroup(name)}
-            onOpenLocalShell={(sh) => handleOpenLocalShell(sh)}
-          />
+          <>
+            <Sidebar
+              width={layout.sidebarWidth}
+              hosts={hosts}
+              groups={groups}
+              hasActiveTab={Boolean(activeTabId)}
+              onConnectHost={(h) => handleConnectHost(h, false)}
+              onConnectHostInSplit={(h) => handleConnectHost(h, true)}
+              onAddHost={() => setHostModal({ open: true, host: null })}
+              onImportSshConfig={() => setSshImportOpen(true)}
+              onEditHost={(h) => setHostModal({ open: true, host: h })}
+              onDeleteHost={(h) => void handleDeleteHost(h)}
+              onMoveHost={(id, g, beforeId) => void handleMoveHost(id, g, beforeId)}
+              onAddGroup={(name) => void handleAddGroup(name)}
+              onOpenLocalShell={(sh) => handleOpenLocalShell(sh)}
+            />
+            <div
+              className={`resize-handle-v ${resizingTarget === 'sidebar' ? 'active' : ''}`}
+              title="拖动调整侧边栏宽度（双击恢复默认）"
+              onMouseDown={(e) => startPanelResize('sidebar', e)}
+              onDoubleClick={() =>
+                setLayout((prev) => ({ ...prev, sidebarWidth: DEFAULT_LAYOUT.sidebarWidth }))
+              }
+            />
+          </>
         )}
 
         <div className="workspace-area">
@@ -505,70 +850,165 @@ export const App: React.FC = () => {
                   onOpenLocalShell={(sh) => handleOpenLocalShell(sh)}
                 />
               ) : (
-                tabs.map((tab) => (
-                  <SplitContainer
-                    key={tab.id}
-                    tab={tab}
-                    sessions={sessions}
-                    settings={settings}
-                    isVisible={tab.id === activeTabId}
-                    onFocusPane={(tid, sid) =>
-                      setTabs((prev) =>
-                        prev.map((t) => (t.id === tid ? { ...t, activePaneId: sid } : t))
-                      )
-                    }
-                    onUserInput={handleUserInput}
-                    onReconnect={handleReconnect}
-                    onClosePane={handleClosePane}
-                    onDisableBroadcast={(tid) =>
-                      setTabs((prev) =>
-                        prev.map((t) => (t.id === tid ? { ...t, broadcast: false } : t))
-                      )
-                    }
-                  />
-                ))
+                <>
+                  {activeTab && (
+                    <ServerSubTabBar
+                      serverTitle={activeTab.serverTitle}
+                      serverSubtitle={activeSession?.subtitle || activeTab.serverTitle}
+                      serverTabs={activeServerTabs}
+                      activeTabId={activeTab.id}
+                      sessions={sessions}
+                      onSelectTab={setActiveTabId}
+                      onCloseTab={handleCloseTab}
+                      onRenameTab={handleRenameTab}
+                      onNewSubTab={handleNewSubTabForActiveServer}
+                    />
+                  )}
+                  {tabs.map((tab) => (
+                    <SplitContainer
+                      key={tab.id}
+                      tab={tab}
+                      sessions={sessions}
+                      settings={settings}
+                      isVisible={tab.id === activeTabId}
+                      onFocusPane={(tid, sid) =>
+                        setTabs((prev) =>
+                          prev.map((t) => (t.id === tid ? { ...t, activePaneId: sid } : t))
+                        )
+                      }
+                      onUserInput={handleUserInput}
+                      onReconnect={handleReconnect}
+                      onClosePane={handleClosePane}
+                      onDisableBroadcast={(tid) =>
+                        setTabs((prev) =>
+                          prev.map((t) => (t.id === tid ? { ...t, broadcast: false } : t))
+                        )
+                      }
+                    />
+                  ))}
+                </>
               )}
 
               {sftpOpen && (
-                <SftpPanel
-                  session={activeSession}
-                  onClose={() => setSftpOpen(false)}
-                  onNotify={showToast}
-                />
+                <>
+                  <div
+                    className={`resize-handle-h ${resizingTarget === 'sftp' ? 'active' : ''}`}
+                    title="拖动调整 SFTP 面板高度（双击恢复默认）"
+                    onMouseDown={(e) => startPanelResize('sftp', e)}
+                    onDoubleClick={() =>
+                      setLayout((prev) => ({ ...prev, sftpHeight: DEFAULT_LAYOUT.sftpHeight }))
+                    }
+                  />
+                  <SftpPanel
+                    height={layout.sftpHeight}
+                    session={activeSession}
+                    onClose={() => setSftpOpen(false)}
+                    onNotify={showToast}
+                  />
+                </>
               )}
             </div>
 
             {rightDrawerTab && (
-              <aside className="right-drawer">
-                <div className="drawer-tabs">
-                  <button
-                    className={`drawer-tab ${rightDrawerTab === 'monitor' ? 'active' : ''}`}
-                    onClick={() => setRightDrawerTab('monitor')}
-                  >
-                    <Activity size={13} /> 状态监控
-                  </button>
-                  <button
-                    className={`drawer-tab ${rightDrawerTab === 'snippets' ? 'active' : ''}`}
-                    onClick={() => setRightDrawerTab('snippets')}
-                  >
-                    <Code2 size={13} /> 快捷命令
-                  </button>
-                </div>
-                <div className="drawer-body">
-                  {rightDrawerTab === 'monitor' ? (
-                    <MonitorPanel session={activeSession} />
-                  ) : (
-                    <SnippetsPanel
-                      snippets={snippets}
-                      canSend={Boolean(activeSession && activeSession.status === 'connected')}
-                      isBroadcast={Boolean(activeTab?.broadcast && (activeTab?.paneIds.length || 0) > 1)}
-                      onSendCommand={handleSendSnippet}
-                      onSaveSnippet={handleSaveSnippet}
-                      onDeleteSnippet={handleDeleteSnippet}
-                    />
-                  )}
-                </div>
-              </aside>
+              <>
+                <div
+                  className={`resize-handle-v ${resizingTarget === 'right' ? 'active' : ''}`}
+                  title="拖动调整右侧面板宽度（双击恢复默认）"
+                  onMouseDown={(e) => startPanelResize('right', e)}
+                  onDoubleClick={() =>
+                    setLayout((prev) => ({ ...prev, rightDrawerWidth: DEFAULT_LAYOUT.rightDrawerWidth }))
+                  }
+                />
+                <aside className="right-drawer" style={{ width: layout.rightDrawerWidth }}>
+                  <div className="drawer-header">
+                    <div className="drawer-header-title">
+                      {rightDrawerTab === 'monitor' ? (
+                        <>
+                          <Activity size={14} color="var(--accent)" />
+                          <span>服务器状态监控</span>
+                        </>
+                      ) : rightDrawerTab === 'snippets' ? (
+                        <>
+                          <Code2 size={14} color="var(--accent)" />
+                          <span>快捷指令</span>
+                        </>
+                      ) : rightDrawerTab === 'notes' ? (
+                        <>
+                          <FileText size={14} color="var(--accent)" />
+                          <span>主机笔记</span>
+                        </>
+                      ) : rightDrawerTab === 'history' ? (
+                        <>
+                          <History size={14} color="var(--accent)" />
+                          <span>历史命令</span>
+                        </>
+                      ) : (
+                        <>
+                          <ArrowLeftRight size={14} color="var(--accent)" />
+                          <span>端口映射</span>
+                        </>
+                      )}
+                    </div>
+                    <button
+                      className="icon-btn"
+                      style={{ width: 24, height: 24 }}
+                      title="关闭右侧边栏"
+                      onClick={() => setRightDrawerTab(null)}
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                  <div className="drawer-body">
+                    {rightDrawerTab === 'monitor' ? (
+                      <MonitorPanel session={activeSession} />
+                    ) : rightDrawerTab === 'snippets' ? (
+                      <SnippetsPanel
+                        snippets={snippets}
+                        canSend={Boolean(activeSession && activeSession.status === 'connected')}
+                        isBroadcast={Boolean(activeTab?.broadcast && (activeTab?.paneIds.length || 0) > 1)}
+                        onSendCommand={handleSendSnippet}
+                        onSaveSnippet={handleSaveSnippet}
+                        onDeleteSnippet={handleDeleteSnippet}
+                      />
+                    ) : rightDrawerTab === 'notes' ? (
+                      <NotesPanel
+                        session={activeSession}
+                        hosts={hosts}
+                        notes={notes}
+                        canSendToTerminal={Boolean(activeSession && activeSession.status === 'connected')}
+                        onSaveNote={handleSaveNote}
+                        onDeleteNote={handleDeleteNote}
+                        onSendToTerminal={(text) => handleSendSnippet(text, false)}
+                        onNotify={showToast}
+                      />
+                    ) : rightDrawerTab === 'history' ? (
+                      <HistoryPanel
+                        session={activeSession}
+                        localHistory={localHistory}
+                        snippets={snippets}
+                        canSend={Boolean(activeSession && activeSession.status === 'connected')}
+                        isBroadcast={Boolean(activeTab?.broadcast && (activeTab?.paneIds.length || 0) > 1)}
+                        onSendCommand={handleSendSnippet}
+                        onSaveSnippet={handleSaveSnippet}
+                        onClearLocalHistory={handleClearLocalHistory}
+                        onNotify={showToast}
+                      />
+                    ) : (
+                      <TunnelsPanel
+                        session={activeSession}
+                        hosts={hosts}
+                        tunnels={tunnels}
+                        runtimeStates={tunnelStates}
+                        onSaveTunnel={handleSaveTunnel}
+                        onDeleteTunnel={handleDeleteTunnel}
+                        onStartTunnel={handleStartTunnel}
+                        onStopTunnel={handleStopTunnel}
+                        onNotify={showToast}
+                      />
+                    )}
+                  </div>
+                </aside>
+              </>
             )}
           </div>
         </div>
@@ -596,16 +1036,17 @@ export const App: React.FC = () => {
           )}
         </div>
         <div className="statusbar-group">
-          <span>字号 {settings.fontSize}px</span>
           <button
             type="button"
             className="statusbar-theme-btn"
-            title="点击切换主题皮肤"
-            onClick={() => setThemePickerOpen(true)}
+            title="打开 MCP 服务中心"
+            onClick={() => setMcpOpen(true)}
+            style={mcpStatus?.running ? { color: 'var(--green)' } : undefined}
           >
-            <Palette size={11} />
-            <span>{APP_THEMES.find((t) => t.id === settings.uiTheme)?.zhName || settings.uiTheme}</span>
+            <Cpu size={11} />
+            <span>{mcpStatus?.running ? `MCP :${mcpStatus.config.port}` : 'MCP 未启动'}</span>
           </button>
+          <span>字号 {settings.fontSize}px</span>
           <span>UTF-8</span>
         </div>
       </footer>
@@ -619,20 +1060,53 @@ export const App: React.FC = () => {
         />
       )}
 
+      {sshImportOpen && (
+        <SshConfigImportModal
+          existingHosts={hosts}
+          groups={groups}
+          onImport={handleImportSshConfigHosts}
+          onClose={() => setSshImportOpen(false)}
+        />
+      )}
+
       {settingsOpen && (
         <SettingsModal
           settings={settings}
           onSave={handleSaveSettings}
-          onOpenThemePicker={() => setThemePickerOpen(true)}
           onClose={() => setSettingsOpen(false)}
         />
       )}
 
-      {themePickerOpen && (
-        <ThemePickerModal
-          settings={settings}
-          onUpdateSettings={handleSaveSettings}
-          onClose={() => setThemePickerOpen(false)}
+      {mcpOpen && mcpStatus && (
+        <McpModal
+          status={mcpStatus}
+          logs={mcpLogs}
+          hosts={hosts}
+          onStart={async () => {
+            const st = await window.liteterm.mcp.start();
+            setMcpStatus(st);
+            showToast(`MCP 服务已启动: ${st.url}`);
+          }}
+          onStop={async () => {
+            const st = await window.liteterm.mcp.stop();
+            setMcpStatus(st);
+            showToast('MCP 服务已停止');
+          }}
+          onUpdateConfig={async (partial) => {
+            const st = await window.liteterm.mcp.updateConfig(partial);
+            setMcpStatus(st);
+          }}
+          onRegenerateToken={async () => {
+            const st = await window.liteterm.mcp.regenerateToken();
+            setMcpStatus(st);
+            showToast('已重新生成 Bearer Token');
+          }}
+          onClearLogs={async () => {
+            await window.liteterm.mcp.clearLogs();
+            setMcpLogs([]);
+          }}
+          onNotify={showToast}
+          onClose={() => setMcpOpen(false)}
         />
       )}
 

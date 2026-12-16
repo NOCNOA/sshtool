@@ -4,11 +4,15 @@ import crypto from 'crypto';
 import { app, safeStorage } from 'electron';
 import {
   AppSettings,
+  CommandHistoryItem,
+  HostNote,
   HostPublic,
   HostRecordInternal,
   HostSaveInput,
+  McpConfig,
   SnippetItem,
   StoreSchema,
+  TunnelRule,
 } from '../types';
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -27,85 +31,37 @@ const DEFAULT_SNIPPETS: SnippetItem[] = [
   {
     id: 'snip-sys-info',
     name: '系统概览与负载',
-    category: '系统监控',
+    category: '常用命令',
     command: 'uname -a && uptime && free -h && df -hT',
     autoEnter: true,
-    description: '查看内核、运行时间、内存与磁盘',
-  },
-  {
-    id: 'snip-ports',
-    name: '查看监听端口',
-    category: '网络诊断',
-    command: 'ss -tulnp || netstat -tulnp',
-    autoEnter: true,
-    description: '列出当前监听的 TCP/UDP 端口及进程',
-  },
-  {
-    id: 'snip-top-mem',
-    name: '内存占用 Top 10 进程',
-    category: '系统监控',
-    command: 'ps aux --sort=-%mem | head -n 11',
-    autoEnter: true,
-    description: '按内存占用从高到低排序',
-  },
-  {
-    id: 'snip-top-cpu',
-    name: 'CPU 占用 Top 10 进程',
-    category: '系统监控',
-    command: 'ps aux --sort=-%cpu | head -n 11',
-    autoEnter: true,
-    description: '按 CPU 占用从高到低排序',
-  },
-  {
-    id: 'snip-du-dir',
-    name: '当前目录大小排序',
-    category: '磁盘管理',
-    command: 'du -sh * 2>/dev/null | sort -rh | head -n 20',
-    autoEnter: true,
-    description: '快速定位大文件或大目录',
-  },
-  {
-    id: 'snip-docker-ps',
-    name: 'Docker 容器状态',
-    category: 'Docker',
-    command: 'docker ps -a --format "table {{.Names}}\\t{{.Status}}\\t{{.Ports}}"',
-    autoEnter: true,
-    description: '以精简表格查看所有容器',
-  },
-  {
-    id: 'snip-docker-stats',
-    name: 'Docker 实时资源占用',
-    category: 'Docker',
-    command: 'docker stats --no-stream',
-    autoEnter: true,
-    description: '查看容器 CPU/内存快照',
-  },
-  {
-    id: 'snip-nginx-reload',
-    name: 'Nginx 校验并重载',
-    category: '服务运维',
-    command: 'nginx -t && systemctl reload nginx',
-    autoEnter: false,
-    description: '先检查配置语法再平滑重载',
-  },
-  {
-    id: 'snip-journalctl',
-    name: '查看最近系统日志',
-    category: '日志排查',
-    command: 'journalctl -n 100 --no-pager',
-    autoEnter: true,
-    description: '输出最近 100 条 systemd 日志',
-  },
-  {
-    id: 'snip-find-large',
-    name: '查找大于 100MB 的文件',
-    category: '磁盘管理',
-    command: 'find / -type f -size +100M -exec ls -lh {} + 2>/dev/null | head -n 20',
-    autoEnter: false,
-    description: '全盘搜索大文件',
+    description: '查看内核、运行时间、内存与磁盘（示例指令，可自行删除）',
   },
 ];
 
+const LEGACY_EXTRA_SNIPPET_IDS = new Set([
+  'snip-ports',
+  'snip-top-mem',
+  'snip-top-cpu',
+  'snip-du-dir',
+  'snip-docker-ps',
+  'snip-docker-stats',
+  'snip-nginx-reload',
+  'snip-journalctl',
+  'snip-find-large',
+]);
+
+function createDefaultMcpConfig(): McpConfig {
+  return {
+    enabled: false,
+    autoStart: false,
+    port: 38472,
+    requireAuth: false,
+    token: `lt_${crypto.randomBytes(18).toString('hex')}`,
+    readOnly: false,
+    blockDangerousCommands: true,
+    allowedHostIds: [],
+  };
+}
 export class AppStore {
   private filePath: string;
   private keyPath: string;
@@ -185,14 +141,29 @@ export class AppStore {
     try {
       if (fs.existsSync(this.filePath)) {
         const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf-8')) as Partial<StoreSchema>;
+        let snippets: SnippetItem[];
+        if (Array.isArray(raw.snippets)) {
+          // If user still has the untouched legacy 10-item preset list, trim extra 9 defaults once
+          const hasAllLegacy =
+            raw.snippets.length >= 10 &&
+            Array.from(LEGACY_EXTRA_SNIPPET_IDS).every((id) =>
+              raw.snippets!.some((s) => s.id === id)
+            );
+          snippets = hasAllLegacy
+            ? raw.snippets.filter((s) => !LEGACY_EXTRA_SNIPPET_IDS.has(s.id))
+            : raw.snippets;
+        } else {
+          snippets = [...DEFAULT_SNIPPETS];
+        }
         return {
           hosts: Array.isArray(raw.hosts) ? raw.hosts : [],
           groups: Array.isArray(raw.groups) && raw.groups.length > 0 ? raw.groups : ['默认分组'],
-          snippets:
-            Array.isArray(raw.snippets) && raw.snippets.length > 0
-              ? raw.snippets
-              : [...DEFAULT_SNIPPETS],
+          snippets,
+          notes: Array.isArray(raw.notes) ? raw.notes : [],
+          tunnels: Array.isArray(raw.tunnels) ? raw.tunnels : [],
+          history: Array.isArray(raw.history) ? raw.history : [],
           settings: { ...DEFAULT_SETTINGS, ...(raw.settings || {}) },
+          mcp: { ...createDefaultMcpConfig(), ...(raw.mcp || {}) },
         };
       }
     } catch {
@@ -202,7 +173,11 @@ export class AppStore {
       hosts: [],
       groups: ['默认分组', '生产环境', '测试环境'],
       snippets: [...DEFAULT_SNIPPETS],
+      notes: [],
+      tunnels: [],
+      history: [],
       settings: { ...DEFAULT_SETTINGS },
+      mcp: createDefaultMcpConfig(),
     };
     this.save(initial);
     return initial;
@@ -318,7 +293,35 @@ export class AppStore {
 
   public deleteHost(id: string): void {
     this.data.hosts = this.data.hosts.filter((h) => h.id !== id);
+    this.data.tunnels = this.data.tunnels.filter((t) => t.hostId !== id);
     this.save();
+  }
+
+  public moveHost(hostId: string, targetGroup: string, beforeHostId?: string): HostPublic[] {
+    const idx = this.data.hosts.findIndex((h) => h.id === hostId);
+    if (idx === -1) return this.getHosts();
+
+    const group = targetGroup.trim() || '默认分组';
+    if (!this.data.groups.includes(group)) {
+      this.data.groups.push(group);
+    }
+
+    const [item] = this.data.hosts.splice(idx, 1);
+    item.group = group;
+
+    if (beforeHostId && beforeHostId !== hostId) {
+      const targetIdx = this.data.hosts.findIndex((h) => h.id === beforeHostId);
+      if (targetIdx >= 0) {
+        this.data.hosts.splice(targetIdx, 0, item);
+      } else {
+        this.data.hosts.push(item);
+      }
+    } else {
+      this.data.hosts.push(item);
+    }
+
+    this.save();
+    return this.getHosts();
   }
 
   public markHostConnected(id: string): void {
@@ -402,5 +405,160 @@ export class AppStore {
     this.data.settings = { ...this.data.settings, ...partial };
     this.save();
     return this.getSettings();
+  }
+
+  public getMcpConfig(): McpConfig {
+    if (!this.data.mcp) {
+      this.data.mcp = createDefaultMcpConfig();
+      this.save();
+    }
+    return { ...this.data.mcp, allowedHostIds: [...(this.data.mcp.allowedHostIds || [])] };
+  }
+
+  public saveMcpConfig(partial: Partial<McpConfig>): McpConfig {
+    this.data.mcp = { ...this.getMcpConfig(), ...partial };
+    this.save();
+    return this.getMcpConfig();
+  }
+
+  public regenerateMcpToken(): McpConfig {
+    return this.saveMcpConfig({ token: `lt_${crypto.randomBytes(18).toString('hex')}` });
+  }
+
+  // Per-host Notes
+  public getNotes(hostKey?: string): HostNote[] {
+    const list = hostKey
+      ? this.data.notes.filter((n) => n.hostKey === hostKey)
+      : this.data.notes;
+    return [...list].sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      return b.updatedAt - a.updatedAt;
+    });
+  }
+
+  public saveNote(
+    input: Omit<HostNote, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }
+  ): HostNote {
+    const now = Date.now();
+    if (input.id) {
+      const idx = this.data.notes.findIndex((n) => n.id === input.id);
+      if (idx >= 0) {
+        const updated: HostNote = {
+          ...this.data.notes[idx],
+          ...input,
+          id: input.id,
+          title: input.title.trim() || '未命名笔记',
+          updatedAt: now,
+        };
+        this.data.notes[idx] = updated;
+        this.save();
+        return updated;
+      }
+    }
+    const created: HostNote = {
+      id: `note-${crypto.randomUUID()}`,
+      hostKey: input.hostKey,
+      title: input.title.trim() || '未命名笔记',
+      content: input.content || '',
+      pinned: Boolean(input.pinned),
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.data.notes.unshift(created);
+    this.save();
+    return created;
+  }
+
+  public deleteNote(id: string): void {
+    this.data.notes = this.data.notes.filter((n) => n.id !== id);
+    this.save();
+  }
+
+  // SSH Port Forwarding Rules
+  public getTunnels(hostId?: string): TunnelRule[] {
+    const list = hostId
+      ? this.data.tunnels.filter((t) => t.hostId === hostId)
+      : this.data.tunnels;
+    return [...list];
+  }
+
+  public saveTunnel(input: Omit<TunnelRule, 'id' | 'createdAt'> & { id?: string }): TunnelRule {
+    if (input.id) {
+      const idx = this.data.tunnels.findIndex((t) => t.id === input.id);
+      if (idx >= 0) {
+        const updated: TunnelRule = {
+          ...this.data.tunnels[idx],
+          ...input,
+          id: input.id,
+          name: input.name.trim() || `${input.type.toUpperCase()} :${input.localPort}`,
+          localHost: input.localHost.trim() || '127.0.0.1',
+          localPort: Number(input.localPort) || 0,
+          remoteHost: input.remoteHost.trim() || '127.0.0.1',
+          remotePort: Number(input.remotePort) || 0,
+        };
+        this.data.tunnels[idx] = updated;
+        this.save();
+        return updated;
+      }
+    }
+    const created: TunnelRule = {
+      id: `tun-${crypto.randomUUID()}`,
+      hostId: input.hostId,
+      name: input.name.trim() || `${input.type.toUpperCase()} :${input.localPort}`,
+      type: input.type,
+      localHost: input.localHost.trim() || '127.0.0.1',
+      localPort: Number(input.localPort) || 0,
+      remoteHost: input.remoteHost.trim() || '127.0.0.1',
+      remotePort: Number(input.remotePort) || 0,
+      autoStart: Boolean(input.autoStart),
+      createdAt: Date.now(),
+    };
+    this.data.tunnels.push(created);
+    this.save();
+    return created;
+  }
+
+  public deleteTunnel(id: string): void {
+    this.data.tunnels = this.data.tunnels.filter((t) => t.id !== id);
+    this.save();
+  }
+
+  // Local recorded command history (per host)
+  public getHistory(hostKey?: string): CommandHistoryItem[] {
+    const list = hostKey
+      ? this.data.history.filter((item) => item.hostKey === hostKey)
+      : this.data.history;
+    return [...list].sort((a, b) => b.timestamp - a.timestamp);
+  }
+
+  public addHistory(hostKey: string, command: string): CommandHistoryItem | null {
+    const cleaned = command.trim();
+    if (!cleaned || cleaned.length > 2000) return null;
+    // Deduplicate identical command for same hostKey by moving to top
+    this.data.history = this.data.history.filter(
+      (h) => !(h.hostKey === hostKey && h.command === cleaned)
+    );
+    const entry: CommandHistoryItem = {
+      id: `hist-${crypto.randomUUID()}`,
+      hostKey,
+      command: cleaned,
+      timestamp: Date.now(),
+      source: 'local',
+    };
+    this.data.history.unshift(entry);
+    if (this.data.history.length > 500) {
+      this.data.history.length = 500;
+    }
+    this.save();
+    return entry;
+  }
+
+  public clearHistory(hostKey?: string): void {
+    if (hostKey) {
+      this.data.history = this.data.history.filter((h) => h.hostKey !== hostKey);
+    } else {
+      this.data.history = [];
+    }
+    this.save();
   }
 }
